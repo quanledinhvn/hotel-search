@@ -1,0 +1,29 @@
+name: hotel-search-test
+
+services:
+  test-db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: hotels_test
+      POSTGRES_PASSWORD: hotels_test
+      POSTGRES_DB: hotels_test
+    tmpfs:
+      - /var/lib/postgresql/data
+    volumes:
+      - ./db/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U hotels_test -d hotels_test"]
+      interval: 2s
+      timeout: 3s
+      retries: 60
+
+  api-test:
+    build: .
+    command: ["npm", "test"]
+    environment:
+      TEST_DATABASE_URL: &test_database_url postgres://hotels_test:hotels_test@test-db:5432/hotels_test
+      DATABASE_URL: *test_database_url
+      TZ: Europe/Paris
+    depends_on:
+      test-db:
+        condition: service_healthy

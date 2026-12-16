@@ -12,12 +12,18 @@ You only need Docker.
 
 ```sh
 docker compose up --build        # API and a small search page on http://localhost:3000
-docker compose exec api npm test # tests
-docker compose exec api npm run typecheck
 ```
 
 The first start seeds the database (about 30 s). Port 3000 taken? `API_PORT=3100 docker compose up --build`.
 `docker compose down -v` resets the database to the seed.
+
+Tests use a separate, temporary Postgres database.
+
+```sh
+docker compose -f docker-compose.test.yml run --build --rm api-test
+docker compose -f docker-compose.test.yml run --build --rm --no-deps api-test npm run typecheck
+docker compose -f docker-compose.test.yml down
+```
 
 ## The code
 
