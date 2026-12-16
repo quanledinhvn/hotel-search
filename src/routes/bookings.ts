@@ -12,7 +12,10 @@ bookingsRouter.post(
   handle(async (req, res) => {
     const { roomId, checkIn, checkOut, adults, childrenAges = [] } = req.body ?? {};
 
-    if (!Number.isInteger(roomId) || !isIsoDate(checkIn) || !isIsoDate(checkOut) || !Number.isInteger(adults) || adults < 1) {
+    if (
+      !Number.isInteger(roomId) || !isIsoDate(checkIn) || !isIsoDate(checkOut) ||
+      checkIn >= checkOut || !Number.isInteger(adults) || adults < 1
+    ) {
       return res.status(400).json({ error: 'roomId, checkIn, checkOut and adults are required' });
     }
 
@@ -24,15 +27,17 @@ bookingsRouter.post(
 
     const nights = nightsBetween(checkIn, checkOut);
     const { rows: inventory } = await pool.query<{ date: string; allotment: number }>(
-      'SELECT date, allotment FROM inventory WHERE room_id = $1 AND date BETWEEN $2 AND $3',
+      'SELECT date, allotment FROM inventory WHERE room_id = $1 AND date >= $2 AND date < $3',
       [roomId, checkIn, checkOut],
     );
     const available = nights.every((night) => inventory.some((i) => i.date === night && i.allotment > 0));
     if (!available) return res.status(409).json({ error: 'Room not available' });
 
     const { rows: rates } = await pool.query<RateRow>(
-      'SELECT start_date, end_date, price_per_night, currency FROM rate_periods WHERE room_id = $1',
-      [roomId],
+      `SELECT start_date, end_date, price_per_night, currency
+       FROM rate_periods
+       WHERE room_id = $1 AND end_date >= $2::date AND start_date < $3::date`,
+      [roomId, checkIn, checkOut],
     );
     const price = priceStay(rates.map(toRatePeriod), checkIn, checkOut);
     if (!price) return res.status(422).json({ error: 'No rate for these dates' });

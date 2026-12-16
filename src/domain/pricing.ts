@@ -1,4 +1,4 @@
-import { nightsBetween } from './dates';
+const DAY_MS = 24 * 60 * 60 * 1000;
 
 export interface RatePeriod {
   startDate: string;
@@ -28,14 +28,31 @@ export interface Price {
   currency: string;
 }
 
-/** Total price of a stay in one room, or null when the room has no rate for it. */
-export function priceStay(rates: RatePeriod[], checkIn: string, checkOut: string): Price | null {
-  const rate = rates.find((r) => r.startDate <= checkIn && checkIn <= r.endDate);
-  if (!rate) return null;
+function toUtcDay(date: string): number {
+  return Date.parse(`${date}T00:00:00Z`) / DAY_MS;
+}
 
-  let total = 0;
-  for (const _night of nightsBetween(checkIn, checkOut)) {
-    total += rate.pricePerNight;
+export function priceStay(rates: readonly RatePeriod[], checkIn: string, checkOut: string): Price | null {
+  const stayStart = toUtcDay(checkIn);
+  const stayEnd = toUtcDay(checkOut);
+  if (!(stayStart < stayEnd)) return null;
+
+  const orderedRates = [...rates].sort((a, b) => a.startDate.localeCompare(b.startDate));
+  let coveredUntil = stayStart;
+  let totalCents = 0;
+  let currency: string | undefined;
+
+  for (const rate of orderedRates) {
+    const start = Math.max(stayStart, toUtcDay(rate.startDate));
+    const end = Math.min(stayEnd, toUtcDay(rate.endDate) + 1);
+    if (start >= end) continue;
+    if (start !== coveredUntil || (currency !== undefined && currency !== rate.currency)) return null;
+
+    totalCents += (end - start) * Math.round(rate.pricePerNight * 100);
+    coveredUntil = end;
+    currency = rate.currency;
   }
-  return { total, currency: rate.currency };
+
+  if (coveredUntil !== stayEnd || currency === undefined) return null;
+  return { total: totalCents / 100, currency };
 }

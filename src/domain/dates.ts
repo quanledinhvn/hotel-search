@@ -19,7 +19,7 @@ export function formatDate(date: Date): string {
 export function nightsBetween(checkIn: string, checkOut: string): string[] {
   const end = parseDate(checkOut);
   const nights: string[] = [];
-  for (let day = parseDate(checkIn); day.getTime() <= end.getTime(); day = new Date(day.getTime() + DAY_MS)) {
+  for (let day = parseDate(checkIn); day.getTime() < end.getTime(); day = new Date(day.getTime() + DAY_MS)) {
     nights.push(formatDate(day));
   }
   return nights;

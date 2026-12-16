@@ -39,6 +39,9 @@ searchRouter.get(
     if (!cityId || !isIsoDate(checkIn) || !isIsoDate(checkOut)) {
       return res.status(400).json({ error: 'cityId, checkIn and checkOut (YYYY-MM-DD) are required' });
     }
+    if (checkIn >= checkOut) {
+      return res.status(400).json({ error: 'checkOut must be after checkIn' });
+    }
 
     const nights = nightsBetween(checkIn, checkOut);
     const orderBy = sort === 'price' ? 'id' : sort; // price is sorted below, once computed
@@ -60,15 +63,17 @@ searchRouter.get(
         if (room.max_adults < adults) continue;
 
         const { rows: inventory } = await pool.query<{ date: string; allotment: number }>(
-          'SELECT date, allotment FROM inventory WHERE room_id = $1 AND date BETWEEN $2 AND $3',
+          'SELECT date, allotment FROM inventory WHERE room_id = $1 AND date >= $2 AND date < $3',
           [room.id, checkIn, checkOut],
         );
         const available = nights.every((night) => inventory.some((i) => i.date === night && i.allotment > 0));
         if (!available) continue;
 
         const { rows: rates } = await pool.query<RateRow>(
-          'SELECT start_date, end_date, price_per_night, currency FROM rate_periods WHERE room_id = $1',
-          [room.id],
+          `SELECT start_date, end_date, price_per_night, currency
+           FROM rate_periods
+           WHERE room_id = $1 AND end_date >= $2::date AND start_date < $3::date`,
+          [room.id, checkIn, checkOut],
         );
         const price = priceStay(rates.map(toRatePeriod), checkIn, checkOut);
         if (!price) continue;

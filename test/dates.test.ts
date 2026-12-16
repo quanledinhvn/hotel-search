@@ -2,14 +2,15 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { nightsBetween } from '../src/domain/dates';
 
-test('a stay starts on its check-in date', () => {
-  assert.equal(nightsBetween('2027-03-10', '2027-03-12')[0], '2027-03-10');
+test('a one-night stay includes check-in and excludes checkout', () => {
+  assert.deepEqual(nightsBetween('2027-03-10', '2027-03-11'), ['2027-03-10']);
 });
 
 test('a stay crosses month ends', () => {
-  assert.ok(nightsBetween('2027-01-30', '2027-02-02').includes('2027-01-31'));
+  assert.deepEqual(nightsBetween('2027-01-30', '2027-02-02'), ['2027-01-30', '2027-01-31', '2027-02-01']);
 });
 
-test('a check-out before the check-in has no nights', () => {
+test('checkout on or before check-in has no nights', () => {
+  assert.deepEqual(nightsBetween('2027-03-10', '2027-03-10'), []);
   assert.deepEqual(nightsBetween('2027-03-12', '2027-03-10'), []);
 });
