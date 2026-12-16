@@ -1,4 +1,4 @@
-import { DAY_MS } from './constants';
+import { CHILD_SURCHARGE_RATE, DAY_MS } from './constants';
 
 export interface RatePeriod {
   startDate: string;
@@ -32,7 +32,12 @@ function toUtcDay(date: string): number {
   return Date.parse(`${date}T00:00:00Z`) / DAY_MS;
 }
 
-export function priceStay(rates: readonly RatePeriod[], checkIn: string, checkOut: string): Price | null {
+export function priceStay(
+  rates: readonly RatePeriod[],
+  checkIn: string,
+  checkOut: string,
+  partyPrice?: { children: number; maxAdults: number },
+): Price | null {
   const stayStart = toUtcDay(checkIn);
   const stayEnd = toUtcDay(checkOut);
   if (!(stayStart < stayEnd)) return null;
@@ -54,5 +59,12 @@ export function priceStay(rates: readonly RatePeriod[], checkIn: string, checkOu
   }
 
   if (coveredUntil !== stayEnd || currency === undefined) return null;
+
+  if (partyPrice && partyPrice.children > 0) {
+    if (partyPrice.maxAdults <= 0) return null;
+    totalCents += Math.round(
+      ((totalCents * partyPrice.children) / partyPrice.maxAdults) * CHILD_SURCHARGE_RATE,
+    );
+  }
   return { total: totalCents / 100, currency };
 }

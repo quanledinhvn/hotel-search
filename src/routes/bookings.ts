@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import { pool } from '../db';
 import { isIsoDate, nightsBetween } from '../domain/dates';
+import { classifyParty, isAgeList } from '../domain/party';
 import { priceStay, toRatePeriod, type RateRow } from '../domain/pricing';
 import { handle } from '../http';
 
@@ -18,12 +19,25 @@ bookingsRouter.post(
     ) {
       return res.status(400).json({ error: 'roomId, checkIn, checkOut and adults are required' });
     }
+    if (!isAgeList(childrenAges)) {
+      return res.status(400).json({ error: 'childrenAges must be an array of integer ages from 0 to 200' });
+    }
+    const party = classifyParty(adults, childrenAges);
 
     const {
       rows: [room],
-    } = await pool.query<{ id: number; max_adults: number }>('SELECT id, max_adults FROM rooms WHERE id = $1', [roomId]);
+    } = await pool.query<{ max_adults: number; max_children: number; max_occupancy: number }>(
+      'SELECT max_adults, max_children, max_occupancy FROM rooms WHERE id = $1',
+      [roomId],
+    );
     if (!room) return res.status(404).json({ error: 'Room not found' });
-    if (adults > room.max_adults) return res.status(422).json({ error: 'Too many guests for this room' });
+    if (
+      party.adults > room.max_adults ||
+      party.children > room.max_children ||
+      party.occupancy > room.max_occupancy
+    ) {
+      return res.status(422).json({ error: 'Too many guests for this room' });
+    }
 
     const { rows: rates } = await pool.query<RateRow>(
       `SELECT start_date, end_date, price_per_night, currency
@@ -31,7 +45,10 @@ bookingsRouter.post(
        WHERE room_id = $1 AND end_date >= $2::date AND start_date < $3::date`,
       [roomId, checkIn, checkOut],
     );
-    const price = priceStay(rates.map(toRatePeriod), checkIn, checkOut);
+    const price = priceStay(rates.map(toRatePeriod), checkIn, checkOut, {
+      children: party.children,
+      maxAdults: room.max_adults,
+    });
     if (!price) return res.status(422).json({ error: 'No rate for these dates' });
 
     const nightCount = nightsBetween(checkIn, checkOut).length;

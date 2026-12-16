@@ -63,6 +63,10 @@ Travelers now want to search and book with children. Product's spec:
 
 If something in the spec is unclear or doesn't fit the data, do what you think is right and write down what you assumed. In real life you'd ask, and we'd rather see the question than a guess you kept to yourself.
 
+To search with children, pass `childrenAges=1,6` in the search query. To book, send `"childrenAges": [1, 6]` in the JSON body. The field is optional and accepts whole ages from 0 through 200. Both endpoints add half of the nightly room rate divided by the room's `max_adults` for each child aged 2–11. The combined surcharge is rounded to the nearest cent once per stay.
+
+For example, search with `cityId=1&checkIn=2027-03-30&checkOut=2027-04-02&adults=2&childrenAges=1,6`. For those dates and guests, booking the Double Standard (`roomId: 1`) uses the same €425 total.
+
 ### 3. NOTES.md
 
 Add a `NOTES.md` (one page is plenty):

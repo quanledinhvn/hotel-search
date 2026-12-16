@@ -21,6 +21,14 @@ test('preserves cent precision across multiple nights', () => {
   assert.deepEqual(priceStay([discounted], '2027-03-10', '2027-03-13'), { total: 239.70, currency: 'EUR' });
 });
 
+test('rounds the child surcharge once after summing occupied nights', () => {
+  const rate = { ...winter, pricePerNight: 100.02 };
+  assert.deepEqual(priceStay([rate], '2027-03-10', '2027-03-12', { children: 1, maxAdults: 2 }), {
+    total: 250.05,
+    currency: 'EUR',
+  });
+});
+
 test('a stay without rates has no price', () => {
   assert.equal(priceStay(rates, '2028-01-10', '2028-01-12'), null);
 });

@@ -64,6 +64,17 @@ describe('GET /hotels/search', () => {
     }
   });
 
+  test('rejects malformed ages and non-integer adult counts', async () => {
+    for (const childrenAges of ['1,,6', '-1', '2.5', '201', '6,']) {
+      assert.equal((await searchHotels({ childrenAges })).status, 400);
+    }
+    const repeated = await fetch(`${baseUrl}/hotels/search?cityId=1&checkIn=2027-05-10&checkOut=2027-05-12&childrenAges=1&childrenAges=6`);
+    assert.equal(repeated.status, 400);
+    for (const adults of ['0', '2.5', 'invalid']) {
+      assert.equal((await searchHotels({ adults })).status, 400);
+    }
+  });
+
   test('returns one offer for Hôtel des Arts at the cheaper cross-season price', async () => {
     const { results } = await getPage({ checkIn: '2027-03-30', checkOut: '2027-04-02', pageSize: '2503' });
     const offers = results.filter(({ hotelId }) => hotelId === 1).map(({ cheapestOffer }) => cheapestOffer);
@@ -157,13 +168,20 @@ describe('POST /bookings', () => {
   const checkIn = '2027-03-30';
   const checkOut = '2027-04-02';
   let roomId: number | undefined;
+  let cityId: number | undefined;
 
-  function book(stay = { checkIn, checkOut }) {
+  function book(input: { checkIn?: string; checkOut?: string; adults?: number; childrenAges?: unknown } = {}) {
     return fetch(`${baseUrl}/bookings`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ roomId, adults: 2, ...stay }),
+      body: JSON.stringify({ roomId, checkIn, checkOut, adults: 2, ...input }),
     });
+  }
+
+  async function searchFixture(query: Record<string, string> = {}): Promise<SearchPage> {
+    const response = await searchHotels({ cityId: String(cityId), checkIn, checkOut, ...query });
+    assert.equal(response.status, 200);
+    return response.json();
   }
 
   async function inventory(from = checkIn, through = '2027-04-01') {
@@ -183,12 +201,20 @@ describe('POST /bookings', () => {
   }
 
   beforeEach(async () => {
-    const { rows: [room] } = await pool.query<{ id: number }>(
-      `INSERT INTO rooms (hotel_id, name, max_adults, max_children, max_occupancy)
-       VALUES (3, 'Test Deluxe King', 2, 1, 3)
-       RETURNING id`,
+    const { rows: [fixture] } = await pool.query<{ city_id: number; room_id: number }>(
+      `WITH city AS (
+         INSERT INTO cities (name, country_code, timezone) VALUES ('Booking test city', 'FR', 'Europe/Paris')
+         RETURNING id
+       ), hotel AS (
+         INSERT INTO hotels (city_id, name, stars) SELECT id, 'Booking test hotel', 3 FROM city RETURNING id
+       ), room AS (
+         INSERT INTO rooms (hotel_id, name, max_adults, max_children, max_occupancy)
+         SELECT id, 'Test Deluxe King', 2, 1, 3 FROM hotel RETURNING id
+       )
+       SELECT city.id AS city_id, room.id AS room_id FROM city, room`,
     );
-    roomId = room.id;
+    roomId = fixture.room_id;
+    cityId = fixture.city_id;
 
     await pool.query(
       `INSERT INTO rate_periods (room_id, start_date, end_date, price_per_night)
@@ -205,13 +231,21 @@ describe('POST /bookings', () => {
   });
 
   afterEach(async () => {
-    if (roomId === undefined) return;
+    if (cityId === undefined) return;
 
-    await pool.query('DELETE FROM bookings WHERE room_id = $1', [roomId]);
-    await pool.query('DELETE FROM inventory WHERE room_id = $1', [roomId]);
-    await pool.query('DELETE FROM rate_periods WHERE room_id = $1', [roomId]);
-    await pool.query('DELETE FROM rooms WHERE id = $1', [roomId]);
+    const { rows } = await pool.query<{ id: number }>(
+      'SELECT r.id FROM rooms r JOIN hotels h ON h.id = r.hotel_id WHERE h.city_id = $1',
+      [cityId],
+    );
+    const roomIds = rows.map(({ id }) => id);
+    await pool.query('DELETE FROM bookings WHERE room_id = ANY($1::int[])', [roomIds]);
+    await pool.query('DELETE FROM inventory WHERE room_id = ANY($1::int[])', [roomIds]);
+    await pool.query('DELETE FROM rate_periods WHERE room_id = ANY($1::int[])', [roomIds]);
+    await pool.query('DELETE FROM rooms WHERE id = ANY($1::int[])', [roomIds]);
+    await pool.query('DELETE FROM hotels WHERE city_id = $1', [cityId]);
+    await pool.query('DELETE FROM cities WHERE id = $1', [cityId]);
     roomId = undefined;
+    cityId = undefined;
   });
 
   test('books a stay across two rate periods for €340 without checkout inventory', async () => {
@@ -221,6 +255,84 @@ describe('POST /bookings', () => {
     assert.equal(booking.room_id, roomId);
     assert.equal(booking.total_price, '340.00');
     assert.equal(booking.currency, 'EUR');
+  });
+
+  test('rejects invalid booking ages without writing a booking or decrementing inventory', async () => {
+    const before = await inventory();
+    for (const childrenAges of [null, '6', ['6'], [-1], [2.5], [201]]) {
+      assert.equal((await book({ childrenAges })).status, 400);
+    }
+    assert.deepEqual(await bookings(), []);
+    assert.deepEqual(await inventory(), before);
+  });
+
+  test('enforces each capacity limit separately in Search and Booking', async () => {
+    const before = await inventory();
+    for (const childrenAges of [[12], [2, 11]]) {
+      assert.equal((await searchFixture({ childrenAges: childrenAges.join(',') })).total, 0);
+      assert.equal((await book({ childrenAges })).status, 422);
+    }
+    await pool.query('UPDATE rooms SET max_children = 2 WHERE id = $1', [roomId]);
+    assert.equal((await searchFixture({ childrenAges: '2,11' })).total, 0);
+    assert.equal((await book({ childrenAges: [2, 11] })).status, 422);
+    assert.deepEqual(await bookings(), []);
+    assert.deepEqual(await inventory(), before);
+  });
+
+  for (const { adults, ages, total } of [
+    { adults: 2, ages: [1, 6], total: 425 },
+    { adults: 2, ages: [0, 1, 1, 0], total: 340 },
+    { adults: 2, ages: [], total: 340 },
+    { adults: 1, ages: [200], total: 340 },
+  ]) {
+    test(`quotes and books €${total} for ${adults} adults with ages [${ages}]`, async () => {
+      const page = await searchFixture({ adults: String(adults), childrenAges: ages.join(',') });
+      assert.equal(page.total, 1);
+      assert.equal(page.results[0].cheapestOffer.roomId, roomId);
+      assert.equal(page.results[0].cheapestOffer.total, total);
+      const response = await book({ adults, childrenAges: ages });
+      assert.equal(response.status, 201);
+      const booking = await response.json();
+      assert.equal(booking.total_price, total.toFixed(2));
+      assert.equal(booking.adults, adults);
+      assert.deepEqual(booking.children_ages, ages);
+      assert.deepEqual(await inventory(), { '2027-03-30': 0, '2027-03-31': 0, '2027-04-01': 0 });
+    });
+  }
+
+  test('chooses and sorts offers after child pricing and counts only eligible hotels', async () => {
+    const { rows } = await pool.query<{ id: number; name: string }>(
+      `WITH hotels_added AS (
+         INSERT INTO hotels (city_id, name, stars)
+         VALUES ($1, 'Competitor', 3), ($1, 'Adults only', 3)
+         RETURNING id, name
+       )
+       INSERT INTO rooms (hotel_id, name, max_adults, max_children, max_occupancy)
+       SELECT hotel_id, 'Flexible room', 3, 1, 4 FROM rooms WHERE id = $2
+       UNION ALL
+       SELECT id, name, 2, CASE WHEN name = 'Competitor' THEN 1 ELSE 0 END, 3 FROM hotels_added
+       RETURNING id, name`,
+      [cityId, roomId],
+    );
+    for (const room of rows) {
+      const rate = room.name === 'Flexible room' ? 105 : room.name === 'Competitor' ? 99 : 50;
+      await pool.query(
+        'INSERT INTO rate_periods (room_id, start_date, end_date, price_per_night) VALUES ($1, $2, $2, $3)',
+        [room.id, checkIn, rate],
+      );
+      await pool.query('INSERT INTO inventory (room_id, date, allotment) VALUES ($1, $2, 1)', [room.id, checkIn]);
+    }
+
+    const query = { checkOut: '2027-03-31' };
+    const base = await searchFixture(query);
+    assert.equal(base.total, 3);
+    assert.equal(base.results[2].cheapestOffer.roomId, roomId);
+    const withChild = await searchFixture({ ...query, childrenAges: '6' });
+    assert.equal(withChild.total, 2);
+    assert.deepEqual(
+      withChild.results.map(({ cheapestOffer: { roomName, total } }) => ({ roomName, total })),
+      [{ roomName: 'Flexible room', total: 122.5 }, { roomName: 'Competitor', total: 123.75 }],
+    );
   });
 
   test('rejects checkout on or before check-in', async () => {
