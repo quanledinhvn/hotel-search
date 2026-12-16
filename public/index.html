@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Hotel search</title>
+    <style>
+      body { font-family: system-ui, sans-serif; max-width: 760px; margin: 2rem auto; padding: 0 1rem; color: #222; }
+      form { display: flex; flex-wrap: wrap; gap: 0.75rem; align-items: end; margin-bottom: 1.5rem; }
+      label { display: flex; flex-direction: column; font-size: 0.85rem; gap: 0.25rem; }
+      input, select, button { font: inherit; padding: 0.35rem 0.5rem; }
+      ul { list-style: none; padding: 0; }
+      li { border-bottom: 1px solid #ddd; padding: 0.75rem 0; display: flex; justify-content: space-between; gap: 1rem; }
+      .muted { color: #777; font-size: 0.9rem; }
+      .price { font-weight: 600; white-space: nowrap; }
+      nav { display: flex; gap: 1rem; align-items: center; }
+    </style>
+  </head>
+  <body>
+    <h1>Hotel search</h1>
+    <form id="search">
+      <label>City <select name="cityId" required></select></label>
+      <label>Check-in <input type="date" name="checkIn" value="2027-05-10" required /></label>
+      <label>Check-out <input type="date" name="checkOut" value="2027-05-12" required /></label>
+      <label>Adults <input type="number" name="adults" value="2" min="1" max="4" /></label>
+      <label>Sort
+        <select name="sort">
+          <option value="price">Price</option>
+          <option value="stars">Stars</option>
+          <option value="name">Name</option>
+        </select>
+      </label>
+      <button>Search</button>
+    </form>
+
+    <p id="status" class="muted"></p>
+    <ul id="results"></ul>
+    <nav>
+      <button id="prev" type="button" hidden>Previous</button>
+      <span id="pages" class="muted"></span>
+      <button id="next" type="button" hidden>Next</button>
+    </nav>
+
+    <script>
+      const form = document.getElementById('search');
+      const status = document.getElementById('status');
+      const list = document.getElementById('results');
+      const prev = document.getElementById('prev');
+      const next = document.getElementById('next');
+      const pages = document.getElementById('pages');
+      let page = 1;
+
+      fetch('/cities')
+        .then((r) => r.json())
+        .then((cities) => {
+          form.cityId.innerHTML = cities.map((c) => `<option value="${c.id}">${c.name}</option>`).join('');
+        });
+
+      async function search() {
+        const params = new URLSearchParams(new FormData(form));
+        params.set('page', page);
+        status.textContent = 'Searching…';
+        list.innerHTML = '';
+        const started = performance.now();
+        const response = await fetch(`/hotels/search?${params}`);
+        const body = await response.json();
+        if (!response.ok) {
+          status.textContent = body.error;
+          return;
+        }
+        const seconds = ((performance.now() - started) / 1000).toFixed(1);
+        status.textContent = `${body.total} hotels (${seconds}s)`;
+        list.innerHTML = body.results
+          .map(
+            (r) => `<li>
+              <div><strong>${r.name}</strong> ${'★'.repeat(r.stars)}<br>
+                <span class="muted">${r.cheapestOffer.roomName}, ${r.cheapestOffer.nights} nights</span></div>
+              <div class="price">${r.cheapestOffer.total} ${r.cheapestOffer.currency}</div>
+            </li>`,
+          )
+          .join('');
+        const pageCount = Math.max(1, Math.ceil(body.total / body.pageSize));
+        pages.textContent = `Page ${page} of ${pageCount}`;
+        prev.hidden = page <= 1;
+        next.hidden = page >= pageCount;
+      }
+
+      form.addEventListener('submit', (event) => {
+        event.preventDefault();
+        page = 1;
+        search();
+      });
+      prev.addEventListener('click', () => { page -= 1; search(); });
+      next.addEventListener('click', () => { page += 1; search(); });
+    </script>
+  </body>
+</html>

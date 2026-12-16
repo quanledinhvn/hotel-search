@@ -1,0 +1,54 @@
+import { Router } from 'express';
+import { pool } from '../db';
+import { isIsoDate, nightsBetween } from '../domain/dates';
+import { priceStay, toRatePeriod, type RateRow } from '../domain/pricing';
+import { handle } from '../http';
+
+export const bookingsRouter = Router();
+
+/** POST /bookings { roomId, checkIn, checkOut, adults, childrenAges? } */
+bookingsRouter.post(
+  '/bookings',
+  handle(async (req, res) => {
+    const { roomId, checkIn, checkOut, adults, childrenAges = [] } = req.body ?? {};
+
+    if (!Number.isInteger(roomId) || !isIsoDate(checkIn) || !isIsoDate(checkOut) || !Number.isInteger(adults) || adults < 1) {
+      return res.status(400).json({ error: 'roomId, checkIn, checkOut and adults are required' });
+    }
+
+    const {
+      rows: [room],
+    } = await pool.query<{ id: number; max_adults: number }>('SELECT id, max_adults FROM rooms WHERE id = $1', [roomId]);
+    if (!room) return res.status(404).json({ error: 'Room not found' });
+    if (adults > room.max_adults) return res.status(422).json({ error: 'Too many guests for this room' });
+
+    const nights = nightsBetween(checkIn, checkOut);
+    const { rows: inventory } = await pool.query<{ date: string; allotment: number }>(
+      'SELECT date, allotment FROM inventory WHERE room_id = $1 AND date BETWEEN $2 AND $3',
+      [roomId, checkIn, checkOut],
+    );
+    const available = nights.every((night) => inventory.some((i) => i.date === night && i.allotment > 0));
+    if (!available) return res.status(409).json({ error: 'Room not available' });
+
+    const { rows: rates } = await pool.query<RateRow>(
+      'SELECT start_date, end_date, price_per_night, currency FROM rate_periods WHERE room_id = $1',
+      [roomId],
+    );
+    const price = priceStay(rates.map(toRatePeriod), checkIn, checkOut);
+    if (!price) return res.status(422).json({ error: 'No rate for these dates' });
+
+    const {
+      rows: [booking],
+    } = await pool.query(
+      `INSERT INTO bookings (room_id, check_in, check_out, adults, children_ages, total_price, currency)
+       VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING *`,
+      [roomId, checkIn, checkOut, adults, childrenAges, price.total, price.currency],
+    );
+
+    for (const night of nights) {
+      await pool.query('UPDATE inventory SET allotment = allotment - 1 WHERE room_id = $1 AND date = $2', [roomId, night]);
+    }
+
+    res.status(201).json(booking);
+  }),
+);
