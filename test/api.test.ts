@@ -414,4 +414,32 @@ describe('POST /bookings', () => {
       '2027-04-10': 0,
     });
   });
+
+  test('quotes and books the same three nights across the Paris clock change', async () => {
+    const stay = { checkIn: '2027-10-30', checkOut: '2027-11-02' };
+    await pool.query(
+      `INSERT INTO rate_periods (room_id, start_date, end_date, price_per_night)
+       VALUES ($1, '2027-10-30', '2027-11-01', 100)`,
+      [roomId],
+    );
+    await pool.query(
+      `INSERT INTO inventory (room_id, date, allotment)
+       VALUES ($1, '2027-10-30', 1), ($1, '2027-10-31', 1), ($1, '2027-11-01', 1)`,
+      [roomId],
+    );
+
+    const page = await searchFixture({ ...stay, childrenAges: '6' });
+    assert.equal(page.total, 1);
+    assert.equal(page.results[0].cheapestOffer.nights, 3);
+    assert.equal(page.results[0].cheapestOffer.total, 375);
+
+    const response = await book({ ...stay, childrenAges: [6] });
+    assert.equal(response.status, 201);
+    assert.equal((await response.json()).total_price, '375.00');
+    assert.deepEqual(await inventory('2027-10-30', '2027-11-01'), {
+      '2027-10-30': 0,
+      '2027-10-31': 0,
+      '2027-11-01': 0,
+    });
+  });
 });
