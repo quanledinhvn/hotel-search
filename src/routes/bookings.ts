@@ -25,14 +25,6 @@ bookingsRouter.post(
     if (!room) return res.status(404).json({ error: 'Room not found' });
     if (adults > room.max_adults) return res.status(422).json({ error: 'Too many guests for this room' });
 
-    const nights = nightsBetween(checkIn, checkOut);
-    const { rows: inventory } = await pool.query<{ date: string; allotment: number }>(
-      'SELECT date, allotment FROM inventory WHERE room_id = $1 AND date >= $2 AND date < $3',
-      [roomId, checkIn, checkOut],
-    );
-    const available = nights.every((night) => inventory.some((i) => i.date === night && i.allotment > 0));
-    if (!available) return res.status(409).json({ error: 'Room not available' });
-
     const { rows: rates } = await pool.query<RateRow>(
       `SELECT start_date, end_date, price_per_night, currency
        FROM rate_periods
@@ -42,18 +34,55 @@ bookingsRouter.post(
     const price = priceStay(rates.map(toRatePeriod), checkIn, checkOut);
     if (!price) return res.status(422).json({ error: 'No rate for these dates' });
 
-    const {
-      rows: [booking],
-    } = await pool.query(
-      `INSERT INTO bookings (room_id, check_in, check_out, adults, children_ages, total_price, currency)
-       VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING *`,
-      [roomId, checkIn, checkOut, adults, childrenAges, price.total, price.currency],
-    );
+    const nightCount = nightsBetween(checkIn, checkOut).length;
+    const inventoryRange = [roomId, checkIn, checkOut];
+    const client = await pool.connect();
+    let discardClient = false;
 
-    for (const night of nights) {
-      await pool.query('UPDATE inventory SET allotment = allotment - 1 WHERE room_id = $1 AND date = $2', [roomId, night]);
+    try {
+      await client.query('BEGIN');
+
+      const { rows: inventory } = await client.query<{ allotment: number }>(
+        `SELECT allotment
+         FROM inventory
+         WHERE room_id = $1 AND date >= $2 AND date < $3
+         ORDER BY date ASC
+         FOR UPDATE`,
+        inventoryRange,
+      );
+      if (inventory.length !== nightCount || inventory.some(({ allotment }) => allotment <= 0)) {
+        await client.query('ROLLBACK');
+        return res.status(409).json({ error: 'Room not available' });
+      }
+
+      const { rowCount } = await client.query(
+        `UPDATE inventory
+         SET allotment = allotment - 1
+         WHERE room_id = $1 AND date >= $2 AND date < $3 AND allotment > 0`,
+        inventoryRange,
+      );
+      if (rowCount !== nightCount) {
+        await client.query('ROLLBACK');
+        return res.status(409).json({ error: 'Room not available' });
+      }
+
+      const { rows: [booking] } = await client.query(
+        `INSERT INTO bookings (room_id, check_in, check_out, adults, children_ages, total_price, currency)
+         VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING *`,
+        [roomId, checkIn, checkOut, adults, childrenAges, price.total, price.currency],
+      );
+
+      await client.query('COMMIT');
+      return res.status(201).json(booking);
+    } catch (error) {
+      try {
+        await client.query('ROLLBACK');
+      } catch {
+        discardClient = true;
+      }
+      throw error;
+    } finally {
+      client.release(discardClient);
     }
-
-    res.status(201).json(booking);
   }),
 );

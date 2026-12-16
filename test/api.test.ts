@@ -73,6 +73,22 @@ describe('POST /bookings', () => {
     });
   }
 
+  async function inventory(from = checkIn, through = '2027-04-01') {
+    const { rows } = await pool.query<{ date: string; allotment: number }>(
+      'SELECT date, allotment FROM inventory WHERE room_id = $1 AND date BETWEEN $2 AND $3 ORDER BY date',
+      [roomId, from, through],
+    );
+    return Object.fromEntries(rows.map(({ date, allotment }) => [date, allotment]));
+  }
+
+  async function bookings() {
+    const { rows } = await pool.query<{ check_in: string; check_out: string }>(
+      'SELECT check_in, check_out FROM bookings WHERE room_id = $1 ORDER BY id',
+      [roomId],
+    );
+    return rows;
+  }
+
   beforeEach(async () => {
     const { rows: [room] } = await pool.query<{ id: number }>(
       `INSERT INTO rooms (hotel_id, name, max_adults, max_children, max_occupancy)
@@ -119,5 +135,78 @@ describe('POST /bookings', () => {
       const response = await book({ checkIn, checkOut: invalidCheckout });
       assert.equal(response.status, 400);
     }
+  });
+
+  test('sells the last room only once when two requests arrive together', async () => {
+    const responses = await Promise.all([book(), book()]);
+    assert.deepEqual(responses.map(({ status }) => status).sort(), [201, 409]);
+    assert.deepEqual(await bookings(), [{ check_in: checkIn, check_out: checkOut }]);
+    assert.deepEqual(await inventory(), { '2027-03-30': 0, '2027-03-31': 0, '2027-04-01': 0 });
+  });
+
+  test('leaves the losing request’s exclusive night available on overlapping stays', async () => {
+    const firstStay = { checkIn, checkOut: '2027-04-01' };
+    const secondStay = { checkIn: '2027-03-31', checkOut };
+    const [first, second] = await Promise.all([book(firstStay), book(secondStay)]);
+    assert.deepEqual([first.status, second.status].sort(), [201, 409]);
+
+    const winner = first.status === 201 ? firstStay : secondStay;
+    assert.deepEqual(await bookings(), [{ check_in: winner.checkIn, check_out: winner.checkOut }]);
+    assert.deepEqual(await inventory(), {
+      '2027-03-30': first.status === 201 ? 0 : 1,
+      '2027-03-31': 0,
+      '2027-04-01': second.status === 201 ? 0 : 1,
+    });
+  });
+
+  for (const unavailableNight of ['missing', 'sold out'] as const) {
+    test(`leaves bookings and inventory unchanged when a middle night is ${unavailableNight}`, async () => {
+      const sql = unavailableNight === 'missing'
+        ? 'DELETE FROM inventory WHERE room_id = $1 AND date = $2'
+        : 'UPDATE inventory SET allotment = 0 WHERE room_id = $1 AND date = $2';
+      await pool.query(sql, [roomId, '2027-03-31']);
+      const before = await inventory();
+
+      assert.equal((await book()).status, 409);
+      assert.deepEqual(await bookings(), []);
+      assert.deepEqual(await inventory(), before);
+    });
+  }
+
+  test('restores inventory when the booking total exceeds the stored amount range', async () => {
+    await pool.query('UPDATE rate_periods SET price_per_night = 50000000 WHERE room_id = $1', [roomId]);
+    const before = await inventory();
+
+    assert.equal((await book()).status, 500);
+    assert.deepEqual(await bookings(), []);
+    assert.deepEqual(await inventory(), before);
+  });
+
+  test('returns the rate error when both rates and inventory are missing', async () => {
+    await pool.query('DELETE FROM rate_periods WHERE room_id = $1', [roomId]);
+    await pool.query('DELETE FROM inventory WHERE room_id = $1', [roomId]);
+
+    const response = await book();
+    assert.equal(response.status, 422);
+    assert.deepEqual(await response.json(), { error: 'No rate for these dates' });
+    assert.deepEqual(await bookings(), []);
+    assert.deepEqual(await inventory(), {});
+  });
+
+  test('books April 7–10 when the checkout night is sold out', async () => {
+    await pool.query(
+      `INSERT INTO inventory (room_id, date, allotment) VALUES
+       ($1, '2027-04-07', 1), ($1, '2027-04-08', 1), ($1, '2027-04-09', 1), ($1, '2027-04-10', 0)`,
+      [roomId],
+    );
+
+    assert.equal((await book({ checkIn: '2027-04-07', checkOut: '2027-04-10' })).status, 201);
+    assert.deepEqual(await bookings(), [{ check_in: '2027-04-07', check_out: '2027-04-10' }]);
+    assert.deepEqual(await inventory('2027-04-07', '2027-04-10'), {
+      '2027-04-07': 0,
+      '2027-04-08': 0,
+      '2027-04-09': 0,
+      '2027-04-10': 0,
+    });
   });
 });
