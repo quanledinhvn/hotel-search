@@ -45,17 +45,119 @@ function searchHotels(query: Record<string, string> = {}) {
 }
 
 describe('GET /hotels/search', () => {
-  test('finds Hôtel des Arts in Paris with a large page size', async () => {
-    const response = await searchHotels({ pageSize: '1000' });
+  interface SearchPage {
+    total: number;
+    results: {
+      hotelId: number;
+      name: string;
+      stars: number;
+      cheapestOffer: { roomId: number; roomName: string; nights: number; total: number; currency: string };
+    }[];
+  }
+
+  async function getPage(query: Record<string, string> = {}): Promise<SearchPage> {
+    const response = await searchHotels(query);
     assert.equal(response.status, 200);
-    const body = await response.json();
-    assert.ok(body.results.some((r: { hotelId: number }) => r.hotelId === 1));
+    return response.json();
+  }
+
+  test('finds Hôtel des Arts in Paris with a large page size', async () => {
+    const { results } = await getPage({ pageSize: '1000' });
+    assert.ok(results.some(({ hotelId }) => hotelId === 1));
   });
 
   test('rejects checkout on or before check-in', async () => {
     for (const checkOut of ['2027-05-10', '2027-05-09']) {
       const response = await searchHotels({ checkOut });
       assert.equal(response.status, 400);
+    }
+  });
+
+  test('returns one offer for Hôtel des Arts at the cheaper cross-season price', async () => {
+    const { results } = await getPage({ checkIn: '2027-03-30', checkOut: '2027-04-02', pageSize: '2503' });
+    const offers = results.filter(({ hotelId }) => hotelId === 1).map(({ cheapestOffer }) => cheapestOffer);
+    assert.deepEqual(offers, [{ roomId: 1, roomName: 'Double Standard', nights: 3, total: 340, currency: 'EUR' }]);
+  });
+
+  test('checks sold-out inventory only when the guest stays that night', async () => {
+    const checkIn = '2027-04-07';
+    const [checkoutOnSoldOutDate, stayingOnSoldOutDate] = await Promise.all(
+      ['2027-04-10', '2027-04-11'].map((checkOut) => getPage({ checkIn, checkOut, pageSize: '2503' })),
+    );
+    assert.equal(checkoutOnSoldOutDate.results.find(({ hotelId }) => hotelId === 1)?.cheapestOffer.roomId, 1);
+    assert.equal(stayingOnSoldOutDate.results.find(({ hotelId }) => hotelId === 1)?.cheapestOffer.roomId, 2);
+  });
+
+  test('excludes a priced room with an inventory gap', async () => {
+    const { rows: [fixture] } = await pool.query<{ city_id: number; hotel_id: number; room_id: number }>(
+      `WITH city AS (
+         INSERT INTO cities (name, country_code, timezone) VALUES ('Test city', 'FR', 'Europe/Paris') RETURNING id
+       ), hotel AS (
+         INSERT INTO hotels (city_id, name, stars) SELECT id, 'Test hotel', 3 FROM city RETURNING id
+       ), room AS (
+         INSERT INTO rooms (hotel_id, name, max_adults, max_children, max_occupancy)
+         SELECT id, 'Test room', 2, 0, 2 FROM hotel RETURNING id
+       )
+       SELECT city.id AS city_id, hotel.id AS hotel_id, room.id AS room_id FROM city, hotel, room`,
+    );
+    const room = [fixture.room_id];
+    const query = { cityId: String(fixture.city_id), checkOut: '2027-05-13' };
+
+    try {
+      await pool.query(
+        `INSERT INTO rate_periods (room_id, start_date, end_date, price_per_night)
+         VALUES ($1, '2027-05-10', '2027-05-12', 100)`,
+        room,
+      );
+      await pool.query(
+        `INSERT INTO inventory (room_id, date, allotment) VALUES ($1, '2027-05-10', 1), ($1, '2027-05-12', 1)`,
+        room,
+      );
+      assert.deepEqual(await getPage(query), { total: 0, page: 1, pageSize: 20, results: [] });
+
+      await pool.query("INSERT INTO inventory (room_id, date, allotment) VALUES ($1, '2027-05-11', 1)", room);
+      const fullStay = await getPage(query);
+      assert.equal(fullStay.total, 1);
+      assert.equal(fullStay.results[0].cheapestOffer.roomId, fixture.room_id);
+    } finally {
+      await pool.query('DELETE FROM inventory WHERE room_id = $1', room);
+      await pool.query('DELETE FROM rate_periods WHERE room_id = $1', room);
+      await pool.query('DELETE FROM rooms WHERE id = $1', room);
+      await pool.query('DELETE FROM hotels WHERE id = $1', [fixture.hotel_id]);
+      await pool.query('DELETE FROM cities WHERE id = $1', [fixture.city_id]);
+    }
+  });
+
+  test('reports the same filtered total on the first, final and out-of-range pages', async () => {
+    const full = await getPage({ pageSize: '2503' });
+    assert.equal(full.total, full.results.length);
+    assert.equal(full.total, new Set(full.results.map(({ hotelId }) => hotelId)).size);
+    assert.ok(full.total > 1000 && full.total < 2503);
+
+    const pageSize = 1000;
+    const lastPage = Math.ceil(full.total / pageSize);
+    const [first, last, beyond] = await Promise.all(
+      [1, lastPage, lastPage + 1].map((page) => getPage({ page: String(page), pageSize: String(pageSize) })),
+    );
+    assert.deepEqual([first.total, last.total, beyond.total], [full.total, full.total, full.total]);
+    assert.deepEqual(first.results, full.results.slice(0, pageSize));
+    assert.deepEqual(last.results, full.results.slice((lastPage - 1) * pageSize));
+    assert.deepEqual(beyond.results, []);
+  });
+
+  test('sorts results by price, stars or name before slicing the page', async () => {
+    const cityId = '2';
+    const { results } = await getPage({ cityId, pageSize: '400' });
+    const comparators = {
+      price: (a: typeof results[number], b: typeof results[number]) => a.cheapestOffer.total - b.cheapestOffer.total,
+      stars: (a: typeof results[number], b: typeof results[number]) => a.stars - b.stars,
+      name: (a: typeof results[number], b: typeof results[number]) => a.name.localeCompare(b.name),
+    };
+
+    for (const [sort, compare] of Object.entries(comparators)) {
+      const page = await getPage({ cityId, sort });
+      const expected = [...results].sort((a, b) => compare(a, b) || a.hotelId - b.hotelId).slice(0, 20);
+      assert.deepEqual(page.results, expected);
     }
   });
 });

@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import { pool } from '../db';
-import { isIsoDate, nightsBetween } from '../domain/dates';
-import { priceStay, toRatePeriod, type RateRow } from '../domain/pricing';
+import { isIsoDate } from '../domain/dates';
+import { priceStay, toRatePeriod, type RatePeriod, type RateRow } from '../domain/pricing';
 import { handle } from '../http';
 
 interface Offer {
@@ -17,6 +17,53 @@ interface Result {
   name: string;
   stars: number;
   cheapestOffer: Offer;
+}
+
+interface AvailableRoom {
+  hotel_id: number;
+  hotel_name: string;
+  stars: number;
+  room_id: number;
+  room_name: string;
+  max_adults: number;
+  nights: number;
+}
+
+async function availableRooms(cityId: number, adults: number, checkIn: string, checkOut: string) {
+  const { rows } = await pool.query<AvailableRoom>(
+    `SELECT h.id AS hotel_id, h.name AS hotel_name, h.stars,
+            r.id AS room_id, r.name AS room_name, r.max_adults,
+            ($3::date - $2::date) AS nights
+     FROM hotels h
+     JOIN rooms r ON r.hotel_id = h.id
+     JOIN inventory i ON i.room_id = r.id
+     WHERE h.city_id = $1
+       AND i.date >= $2::date AND i.date < $3::date
+       AND i.allotment > 0
+     GROUP BY h.id, r.id
+     HAVING COUNT(*) = ($3::date - $2::date)`,
+    [cityId, checkIn, checkOut],
+  );
+  const minimumAdults = Number.isNaN(adults) ? -Infinity : adults;
+  return rows.filter(({ max_adults }) => max_adults >= minimumAdults);
+}
+
+async function loadRates(roomIds: number[], checkIn: string, checkOut: string) {
+  const { rows } = await pool.query<RateRow & { room_id: number }>(
+    `SELECT room_id, start_date, end_date, price_per_night, currency
+     FROM rate_periods
+     WHERE room_id = ANY($1::int[])
+       AND end_date >= $2::date AND start_date < $3::date`,
+    [roomIds, checkIn, checkOut],
+  );
+  const rates = new Map<number, RatePeriod[]>();
+  for (const row of rows) {
+    const period = toRatePeriod(row);
+    const roomRates = rates.get(row.room_id);
+    if (roomRates) roomRates.push(period);
+    else rates.set(row.room_id, [period]);
+  }
+  return rates;
 }
 
 export const searchRouter = Router();
@@ -43,55 +90,35 @@ searchRouter.get(
       return res.status(400).json({ error: 'checkOut must be after checkIn' });
     }
 
-    const nights = nightsBetween(checkIn, checkOut);
-    const orderBy = sort === 'price' ? 'id' : sort; // price is sorted below, once computed
+    const rooms = await availableRooms(cityId, adults, checkIn, checkOut);
+    if (!rooms.length) return res.json({ total: 0, page, pageSize, results: [] });
 
-    const { rows: hotels } = await pool.query<{ id: number; name: string; stars: number }>(
-      `SELECT id, name, stars FROM hotels WHERE city_id = $1 ORDER BY ${orderBy}`,
-      [cityId],
-    );
+    const rates = await loadRates(rooms.map((room) => room.room_id), checkIn, checkOut);
+    const bestByHotel = new Map<number, Result>();
+    for (const room of rooms) {
+      const price = priceStay(rates.get(room.room_id) ?? [], checkIn, checkOut);
+      if (!price) continue;
 
-    const results: Result[] = [];
-    for (const hotel of hotels) {
-      const { rows: rooms } = await pool.query<{ id: number; name: string; max_adults: number }>(
-        'SELECT id, name, max_adults FROM rooms WHERE hotel_id = $1',
-        [hotel.id],
-      );
+      const best = bestByHotel.get(room.hotel_id)?.cheapestOffer;
+      if (best && (price.total > best.total || (price.total === best.total && room.room_id >= best.roomId))) continue;
 
-      let best: Offer | null = null;
-      for (const room of rooms) {
-        if (room.max_adults < adults) continue;
-
-        const { rows: inventory } = await pool.query<{ date: string; allotment: number }>(
-          'SELECT date, allotment FROM inventory WHERE room_id = $1 AND date >= $2 AND date < $3',
-          [room.id, checkIn, checkOut],
-        );
-        const available = nights.every((night) => inventory.some((i) => i.date === night && i.allotment > 0));
-        if (!available) continue;
-
-        const { rows: rates } = await pool.query<RateRow>(
-          `SELECT start_date, end_date, price_per_night, currency
-           FROM rate_periods
-           WHERE room_id = $1 AND end_date >= $2::date AND start_date < $3::date`,
-          [room.id, checkIn, checkOut],
-        );
-        const price = priceStay(rates.map(toRatePeriod), checkIn, checkOut);
-        if (!price) continue;
-
-        if (!best || price.total < best.total) {
-          best = { roomId: room.id, roomName: room.name, nights: nights.length, ...price };
-        }
-      }
-
-      if (best) results.push({ hotelId: hotel.id, name: hotel.name, stars: hotel.stars, cheapestOffer: best });
+      bestByHotel.set(room.hotel_id, {
+        hotelId: room.hotel_id,
+        name: room.hotel_name,
+        stars: room.stars,
+        cheapestOffer: { roomId: room.room_id, roomName: room.room_name, nights: room.nights, ...price },
+      });
     }
 
-    if (sort === 'price') {
-      results.sort((a, b) => a.cheapestOffer.total - b.cheapestOffer.total);
-    }
+    const results = [...bestByHotel.values()];
+    results.sort((a, b) => {
+      if (sort === 'stars') return a.stars - b.stars || a.hotelId - b.hotelId;
+      if (sort === 'name') return a.name.localeCompare(b.name) || a.hotelId - b.hotelId;
+      return a.cheapestOffer.total - b.cheapestOffer.total || a.hotelId - b.hotelId;
+    });
 
     res.json({
-      total: hotels.length,
+      total: results.length,
       page,
       pageSize,
       results: results.slice((page - 1) * pageSize, page * pageSize),
