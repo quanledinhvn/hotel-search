@@ -5,6 +5,7 @@ import { after, afterEach, before, beforeEach, describe, test } from 'node:test'
 import type { Server } from 'node:http';
 import { app } from '../src/app';
 import { pool } from '../src/db';
+import type { SearchPage } from '../src/routes/search';
 
 assert.ok(
   process.env.TEST_DATABASE_URL && process.env.DATABASE_URL === process.env.TEST_DATABASE_URL,
@@ -45,16 +46,6 @@ function searchHotels(query: Record<string, string> = {}) {
 }
 
 describe('GET /hotels/search', () => {
-  interface SearchPage {
-    total: number;
-    results: {
-      hotelId: number;
-      name: string;
-      stars: number;
-      cheapestOffer: { roomId: number; roomName: string; nights: number; total: number; currency: string };
-    }[];
-  }
-
   async function getPage(query: Record<string, string> = {}): Promise<SearchPage> {
     const response = await searchHotels(query);
     assert.equal(response.status, 200);

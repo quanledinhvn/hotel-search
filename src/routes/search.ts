@@ -19,6 +19,13 @@ interface Result {
   cheapestOffer: Offer;
 }
 
+export interface SearchPage {
+  total: number;
+  page: number;
+  pageSize: number;
+  results: Result[];
+}
+
 interface AvailableRoom {
   hotel_id: number;
   hotel_name: string;
@@ -91,7 +98,7 @@ searchRouter.get(
     }
 
     const rooms = await availableRooms(cityId, adults, checkIn, checkOut);
-    if (!rooms.length) return res.json({ total: 0, page, pageSize, results: [] });
+    if (!rooms.length) return res.json({ total: 0, page, pageSize, results: [] } satisfies SearchPage);
 
     const rates = await loadRates(rooms.map((room) => room.room_id), checkIn, checkOut);
     const bestByHotel = new Map<number, Result>();
@@ -122,6 +129,6 @@ searchRouter.get(
       page,
       pageSize,
       results: results.slice((page - 1) * pageSize, page * pageSize),
-    });
+    } satisfies SearchPage);
   }),
 );
