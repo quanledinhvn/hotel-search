@@ -72,16 +72,12 @@ bookingsRouter.post(
         return res.status(409).json({ error: 'Room not available' });
       }
 
-      const { rowCount } = await client.query(
+      await client.query(
         `UPDATE inventory
          SET allotment = allotment - 1
          WHERE room_id = $1 AND date >= $2 AND date < $3 AND allotment > 0`,
         inventoryRange,
       );
-      if (rowCount !== nightCount) {
-        await client.query('ROLLBACK');
-        return res.status(409).json({ error: 'Room not available' });
-      }
 
       const { rows: [booking] } = await client.query(
         `INSERT INTO bookings (room_id, check_in, check_out, adults, children_ages, total_price, currency)
